@@ -6,6 +6,8 @@
 //   2. Contacts deleted from Notion are removed from Google (max 10 per run, as a safety guard).
 //   3. Contacts that exist only in Google (e.g. saved quickly on the phone) are imported into Notion
 //      as Status "To review", Source "Phone".
+//   4. Photos flow the other way: a contact's phone photo becomes its Notion page icon, and is
+//      kept up to date when the photo is added or changed on the phone.
 //
 // Settings (Worker -> Settings -> Variables and Secrets):
 //   NOTION_TOKEN, NOTION_DATA_SOURCE_ID                       (Secret)
@@ -15,7 +17,7 @@
 
 const NOTION_VERSION = "2025-09-03";
 const PEOPLE = "https://people.googleapis.com/v1/";
-const PERSON_FIELDS = "names,phoneNumbers,emailAddresses,organizations,birthdays,addresses,memberships,clientData,metadata";
+const PERSON_FIELDS = "names,phoneNumbers,emailAddresses,organizations,birthdays,addresses,memberships,clientData,metadata,photos";
 const UPDATE_FIELDS = "names,phoneNumbers,emailAddresses,organizations,birthdays,addresses,memberships,clientData";
 const KEY = "notionPageId";          // marker stored on each Google contact the sync manages
 const HASH = "notionHash";           // fingerprint of the Notion fields last copied to the phone
@@ -118,7 +120,8 @@ async function sync(env) {
     if (!room()) break;
     actions.push({ do: "import to Notion for review", name: c.name });
     if (dry) continue;
-    const page = await io.createPage({
+    const photo = photoOf(p);
+    const page = await io.createPage(photo ? { type: "external", external: { url: photo } } : null, {
       Name: { title: [{ text: { content: c.name } }] },
       Mobile: { phone_number: c.mobile || null },
       "Phone 2": { phone_number: c.phone2 || null },
@@ -136,6 +139,19 @@ async function sync(env) {
     // Fingerprint what Notion now holds, so the next run doesn't push it straight back
     const inNotion = { ...c, address: addressType === "rich_text" ? c.address : "", group: "" };
     await io.updatePerson(p, { clientData: [{ key: KEY, value: page.id }, { key: HASH, value: fingerprint(inNotion) }] }, "clientData");
+  }
+
+  // 4. Phone photos -> Notion page icons
+  for (const page of pages) {
+    const g = byRes.get(readNotion(page).googleId);
+    if (!g) continue;
+    const want = photoOf(g);
+    const have = page.icon?.type === "external" ? page.icon.external.url : "";
+    const ours = have.includes("googleusercontent.com");
+    if (want ? photoKey(want) === photoKey(have) : !ours) continue;
+    if (!room()) break;
+    actions.push({ do: want ? "photo to Notion" : "remove photo in Notion", name: readNotion(page).name });
+    if (!dry) await io.setIcon(page.id, want ? { type: "external", external: { url: want } } : null);
   }
 
   const done = io.calls() < CALL_BUDGET;
@@ -235,6 +251,12 @@ function fromPerson(p) {
   };
 }
 
+// A real photo set on the phone (not Google's generated letter avatar), at a size good for an icon
+function photoOf(p) {
+  const ph = (p.photos || []).find((x) => x.metadata?.primary && !x.default && x.url);
+  return ph ? ph.url.replace(/=s\d+(-[a-z]+)?$/, "") + "=s200" : "";
+}
+const photoKey = (url) => (url || "").split("=")[0];
 const displayName = (p) => p.names?.[0]?.displayName || "";
 const clientValue = (p, key = KEY) => (p.clientData || []).find((d) => d.key === key)?.value || "";
 const rt = (s) => ({ rich_text: s ? [{ text: { content: String(s).slice(0, 2000) } }] : [] });
@@ -279,9 +301,11 @@ function makeIO(env) {
     },
     schema: () => notion("data_sources/" + env.NOTION_DATA_SOURCE_ID),
     updatePage: (id, properties) => notion("pages/" + id, "PATCH", { properties }),
-    createPage: (properties) => notion("pages", "POST", {
+    createPage: (icon, properties) => notion("pages", "POST", {
       parent: { type: "data_source_id", data_source_id: env.NOTION_DATA_SOURCE_ID }, properties,
+      ...(icon ? { icon } : {}),
     }),
+    setIcon: (id, icon) => notion("pages/" + id, "PATCH", { icon }),
 
     async googleLogin() {
       const res = await call("https://oauth2.googleapis.com/token", {
