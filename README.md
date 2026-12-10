@@ -71,6 +71,7 @@ Under the Worker's **Settings → Variables and Secrets**:
 - **Large lists sync in batches.** Cloudflare's free plan limits how many requests one run can make, so about 15 changes go through per run and the rest follow on later runs.
 - **Contacts removed from Google** go to Google Contacts' Trash for 30 days, so you can restore them if needed.
 - **Address** can be a Text or a Place property. With Place, addresses go to your phone, but contacts imported from your phone arrive without one, because Notion only accepts a Place with map coordinates.
+- **Updates never remove phone data Notion can't hold:** labels, a 3rd+ phone number, extra emails, birthdays without a year. Clearing a field in Notion also leaves the phone's value in place; delete it on the phone if you want it gone.
 - **Name splitting:** the last word becomes the surname ("Ram Kumar Sharma" → Ram Kumar / Sharma).
 
 ## License

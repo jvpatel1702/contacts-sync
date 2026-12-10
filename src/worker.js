@@ -18,6 +18,7 @@ const PEOPLE = "https://people.googleapis.com/v1/";
 const PERSON_FIELDS = "names,phoneNumbers,emailAddresses,organizations,birthdays,addresses,memberships,clientData,metadata";
 const UPDATE_FIELDS = "names,phoneNumbers,emailAddresses,organizations,birthdays,addresses,memberships,clientData";
 const KEY = "notionPageId";          // marker stored on each Google contact the sync manages
+const HASH = "notionHash";           // fingerprint of the Notion fields last copied to the phone
 const CALL_BUDGET = 44;              // Cloudflare free plan allows 50 outbound requests per run
 const MAX_ORPHAN_DELETES = 10;
 
@@ -67,13 +68,14 @@ async function sync(env) {
     if (c.googleId) linked.add(c.googleId);
     const want = c.sync && c.status !== "Archived" && !!c.name;
     const g = c.googleId ? byRes.get(c.googleId) : null;
-    const changed = !c.lastSynced || Date.parse(page.last_edited_time) > Date.parse(c.lastSynced);
+    const h = fingerprint(c);
+    const changed = g && clientValue(g, HASH) !== h;
 
     if (want && !g) {
       if (!room()) break;
       actions.push({ do: "add to phone", name: c.name });
       if (dry) continue;
-      const person = await io.createPerson(await toPerson(c, groups, io));
+      const person = await io.createPerson(await toPerson(c, groups, io, h));
       await io.updatePage(c.id, {
         "Google ID": rt(person.resourceName), "Last synced": date(now),
         ...(c.source ? {} : { Source: { select: { name: "Notion" } } }),
@@ -82,7 +84,7 @@ async function sync(env) {
       if (!room()) break;
       actions.push({ do: "update on phone", name: c.name });
       if (dry) continue;
-      await io.updatePerson(g, await toPerson(c, groups, io), UPDATE_FIELDS);
+      await io.updatePerson(g, merge(g, await toPerson(c, groups, io, h), c), UPDATE_FIELDS);
       await io.updatePage(c.id, { "Last synced": date(now) });
     } else if (!want && c.googleId) {
       if (!room()) break;
@@ -131,7 +133,9 @@ async function sync(env) {
       "Google ID": rt(p.resourceName),
       "Last synced": date(now),
     });
-    await io.updatePerson(p, { clientData: [{ key: KEY, value: page.id }] }, "clientData");
+    // Fingerprint what Notion now holds, so the next run doesn't push it straight back
+    const inNotion = { ...c, address: addressType === "rich_text" ? c.address : "", group: "" };
+    await io.updatePerson(p, { clientData: [{ key: KEY, value: page.id }, { key: HASH, value: fingerprint(inNotion) }] }, "clientData");
   }
 
   const done = io.calls() < CALL_BUDGET;
@@ -167,7 +171,34 @@ function readNotion(page) {
   };
 }
 
-async function toPerson(c, groups, io) {
+// Short fingerprint of the fields the sync copies; a change means the contact was edited in Notion
+function fingerprint(c) {
+  const str = JSON.stringify([c.name, c.mobile, c.phone2, c.email, c.company, c.jobTitle, c.birthday, c.address, c.group]
+    .map((v) => String(v || "").trim()));
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(16);
+}
+
+// Notion wins for the fields it holds, but an update never removes what Notion can't hold:
+// labels, 3rd+ phone numbers, extra emails, year-less birthdays, and empty Notion fields.
+function merge(g, person, c) {
+  const out = { ...person };
+  if ((g.names?.[0]?.displayName || "") === c.name) out.names = g.names;
+  out.phoneNumbers = [...person.phoneNumbers, ...(g.phoneNumbers || []).slice(2)];
+  out.emailAddresses = [...person.emailAddresses, ...(g.emailAddresses || []).slice(1)];
+  if (!person.organizations.length) out.organizations = g.organizations || [];
+  if (!person.birthdays.length) out.birthdays = g.birthdays || [];
+  if (!person.addresses.length) out.addresses = g.addresses || [];
+  const seen = new Set();
+  out.memberships = [...(g.memberships || []), ...person.memberships]
+    .filter((m) => m.contactGroupMembership?.contactGroupResourceName)
+    .filter((m) => !seen.has(m.contactGroupMembership.contactGroupResourceName) && seen.add(m.contactGroupMembership.contactGroupResourceName))
+    .map((m) => ({ contactGroupMembership: { contactGroupResourceName: m.contactGroupMembership.contactGroupResourceName } }));
+  return out;
+}
+
+async function toPerson(c, groups, io, hash) {
   const parts = c.name.split(/\s+/);
   const given = parts.length > 1 ? parts.slice(0, -1).join(" ") : parts[0];
   const family = parts.length > 1 ? parts[parts.length - 1] : "";
@@ -185,7 +216,7 @@ async function toPerson(c, groups, io) {
     birthdays: b ? [{ date: { year: +b[1], month: +b[2], day: +b[3] } }] : [],
     addresses: c.address ? [{ streetAddress: c.address }] : [],
     memberships,
-    clientData: [{ key: KEY, value: c.id }],
+    clientData: [{ key: KEY, value: c.id }, { key: HASH, value: hash }],
   };
 }
 
@@ -205,7 +236,7 @@ function fromPerson(p) {
 }
 
 const displayName = (p) => p.names?.[0]?.displayName || "";
-const clientValue = (p) => (p.clientData || []).find((d) => d.key === KEY)?.value || "";
+const clientValue = (p, key = KEY) => (p.clientData || []).find((d) => d.key === key)?.value || "";
 const rt = (s) => ({ rich_text: s ? [{ text: { content: String(s).slice(0, 2000) } }] : [] });
 const date = (s) => ({ date: { start: s } });
 
