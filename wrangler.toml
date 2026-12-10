@@ -4,7 +4,7 @@ compatibility_date = "2026-12-01"
 keep_vars = true        # don't wipe settings added in the dashboard on deploy
 
 [triggers]
-crons = ["*/15 * * * *"]   # every 15 minutes
+crons = ["*/5 * * * *"]   # every 5 minutes
 
 # Secrets (dashboard or `npx wrangler secret put <NAME>`):
 #   NOTION_TOKEN, NOTION_DATA_SOURCE_ID, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,

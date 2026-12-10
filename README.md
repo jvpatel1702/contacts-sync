@@ -2,7 +2,7 @@
 
 Keep your contacts in Notion, with as much detail as you like, and get a clean copy on your phone automatically.
 
-- **Notion is the main list.** Contacts with **Sync to phone** ticked are copied to Google Contacts every 15 minutes, and from there to your phone.
+- **Notion is the main list.** Contacts with **Sync to phone** ticked are copied to Google Contacts every 5 minutes, and from there to your phone.
 - **Unticked, Archived or deleted contacts are removed from your phone.** Edits made in Notion always win.
 - **Contacts saved quickly on your phone** come into Notion as **Status: To review**, **Source: Phone**, so nothing gets lost.
 - **Groups become Google labels.** Only phone-relevant fields are copied: name, phones, email, company, job title, birthday and address. Everything else stays in Notion.
@@ -35,7 +35,7 @@ Keep the **data source ID** it prints. Then, in Notion, add your views (Active, 
 ### 3. Deploy the Worker
 Use either method:
 - **Dashboard:** Workers & Pages → Create → Hello World → Edit code → paste `src/worker.js` → Deploy.
-  Then, under **Settings → Triggers → Cron Triggers**, add `*/15 * * * *`.
+  Then, under **Settings → Triggers → Cron Triggers**, add `*/5 * * * *`.
 - **From GitHub:** connect the repo under the Worker's **Settings → Build** (`wrangler.toml` already sets the cron schedule).
 
 ### 4. Add settings
@@ -53,7 +53,7 @@ Under the Worker's **Settings → Variables and Secrets**:
 
 ### 5. Dry run, then go live
 1. Open `https://<your-worker>.workers.dev/run?key=<APP_PASSCODE>`. It lists what *would* happen and changes nothing.
-2. If the list looks right, set `DRY_RUN` to `false`. From then on it syncs every 15 minutes, and you can open the same link to sync immediately.
+2. If the list looks right, set `DRY_RUN` to `false`. From then on it syncs every 5 minutes, and you can open the same link to sync immediately.
 
 **On iPhone:** make sure Google contacts are turned on under **Settings → Contacts → Accounts → (your Google account) → Contacts**.
 
