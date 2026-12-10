@@ -68,36 +68,49 @@ async function sync(env) {
   const linked = new Set();
   const room = () => io.calls() < CALL_BUDGET;
 
+  // Runs one action; an error is recorded on that action and the run carries on
+  const attempt = async (action, fn) => {
+    actions.push(action);
+    if (dry) return;
+    try { await fn(); } catch (e) { action.error = e.message; }
+  };
+
   // 1. Notion -> Google
   for (const page of pages) {
     const c = readNotion(page);
     if (c.googleId) linked.add(c.googleId);
     const want = c.sync && c.status !== "Archived" && !!c.name;
     const g = c.googleId ? byRes.get(c.googleId) : null;
+    const owner = g ? clientValue(g) : "";
+    if (owner && owner !== c.id && pageIds.has(owner)) {
+      actions.push({ do: "duplicate ignored", name: c.name,
+        note: "Another Notion page is linked to the same phone contact. Delete one of the two pages." });
+      continue;
+    }
     const h = fingerprint(c);
     const changed = g && clientValue(g, HASH) !== h;
 
     if (want && !g) {
       if (!room()) break;
-      actions.push({ do: "add to phone", name: c.name });
-      if (dry) continue;
-      const person = await io.createPerson(await toPerson(c, groups, io, h));
-      await io.updatePage(c.id, {
-        "Google ID": rt(person.resourceName), "Last synced": date(now),
-        ...(c.source ? {} : { Source: { select: { name: "Notion" } } }),
+      await attempt({ do: "add to phone", name: c.name }, async () => {
+        const person = await io.createPerson(await toPerson(c, groups, io, h));
+        await io.updatePage(c.id, {
+          "Google ID": rt(person.resourceName), "Last synced": date(now),
+          ...(c.source ? {} : { Source: { select: { name: "Notion" } } }),
+        });
       });
     } else if (want && g && changed) {
       if (!room()) break;
-      actions.push({ do: "update on phone", name: c.name });
-      if (dry) continue;
-      await io.updatePerson(g, merge(g, await toPerson(c, groups, io, h), c), UPDATE_FIELDS);
-      await io.updatePage(c.id, { "Last synced": date(now) });
+      await attempt({ do: "update on phone", name: c.name }, async () => {
+        await io.updatePerson(g, merge(g, await toPerson(c, groups, io, h), c), UPDATE_FIELDS);
+        await io.updatePage(c.id, { "Last synced": date(now) });
+      });
     } else if (!want && c.googleId) {
       if (!room()) break;
-      actions.push({ do: g ? "remove from phone" : "clear stale Google ID", name: c.name });
-      if (dry) continue;
-      if (g) await io.deletePerson(g.resourceName);
-      await io.updatePage(c.id, { "Google ID": rt(""), "Last synced": date(now) });
+      await attempt({ do: g ? "remove from phone" : "clear stale Google ID", name: c.name }, async () => {
+        if (g) await io.deletePerson(g.resourceName);
+        await io.updatePage(c.id, { "Google ID": rt(""), "Last synced": date(now) });
+      });
     }
   }
 
@@ -111,8 +124,8 @@ async function sync(env) {
   } else {
     for (const p of orphans) {
       if (!room()) break;
-      actions.push({ do: "remove from phone (deleted in Notion)", name: displayName(p) });
-      if (!dry) await io.deletePerson(p.resourceName);
+      await attempt({ do: "remove from phone (deleted in Notion)", name: displayName(p) },
+        () => io.deletePerson(p.resourceName));
     }
   }
 
@@ -122,28 +135,28 @@ async function sync(env) {
     const c = fromPerson(p);
     if (!c.name) continue;
     if (!room()) break;
-    actions.push({ do: "import to Notion for review", name: c.name });
-    if (dry) continue;
-    const photo = photoOf(p);
-    const page = await io.createPage(photo ? { type: "external", external: { url: photo } } : null, {
-      Name: { title: [{ text: { content: c.name } }] },
-      Mobile: { phone_number: c.mobile || null },
-      "Phone 2": { phone_number: c.phone2 || null },
-      Email: { email: c.email || null },
-      Company: rt(c.company), "Job Title": rt(c.jobTitle),
-      // A Place address can only be written with map coordinates, so it's left for you to fill in
-      ...(addressType === "rich_text" ? { Address: rt(c.address) } : {}),
-      Birthday: c.birthday ? date(c.birthday) : { date: null },
-      "Sync to phone": { checkbox: true },
-      Status: { select: { name: "To review" } },
-      Source: { select: { name: "Phone" } },
-      "Google ID": rt(p.resourceName),
-      "Last synced": date(now),
-      ...photoProps(photo),
+    await attempt({ do: "import to Notion for review", name: c.name }, async () => {
+      const photo = photoOf(p);
+      const page = await io.createPage(photo ? { type: "external", external: { url: photo } } : null, {
+        Name: { title: [{ text: { content: c.name } }] },
+        Mobile: { phone_number: c.mobile || null },
+        "Phone 2": { phone_number: c.phone2 || null },
+        Email: { email: c.email || null },
+        Company: rt(c.company), "Job Title": rt(c.jobTitle),
+        // A Place address can only be written with map coordinates, so it's left for you to fill in
+        ...(addressType === "rich_text" ? { Address: rt(c.address) } : {}),
+        Birthday: c.birthday ? date(c.birthday) : { date: null },
+        "Sync to phone": { checkbox: true },
+        Status: { select: { name: "To review" } },
+        Source: { select: { name: "Phone" } },
+        "Google ID": rt(p.resourceName),
+        "Last synced": date(now),
+        ...photoProps(photo),
+      });
+      // Fingerprint what Notion now holds, so the next run doesn't push it straight back
+      const inNotion = { ...c, address: addressType === "rich_text" ? c.address : "", group: "" };
+      await io.updatePerson(p, { clientData: [{ key: KEY, value: page.id }, { key: HASH, value: fingerprint(inNotion) }] }, "clientData");
     });
-    // Fingerprint what Notion now holds, so the next run doesn't push it straight back
-    const inNotion = { ...c, address: addressType === "rich_text" ? c.address : "", group: "" };
-    await io.updatePerson(p, { clientData: [{ key: KEY, value: page.id }, { key: HASH, value: fingerprint(inNotion) }] }, "clientData");
   }
 
   // 4. Phone photos -> Notion page icons
@@ -158,8 +171,8 @@ async function sync(env) {
     const fileOk = !hasPhotoProp || (want ? photoKey(want) === photoKey(file) : !file.includes("googleusercontent.com"));
     if (iconOk && fileOk) continue;
     if (!room()) break;
-    actions.push({ do: want ? "photo to Notion" : "remove photo in Notion", name: readNotion(page).name });
-    if (!dry) await io.setIcon(page.id, want ? { type: "external", external: { url: want } } : null, photoProps(want));
+    await attempt({ do: want ? "photo to Notion" : "remove photo in Notion", name: readNotion(page).name },
+      () => io.setIcon(page.id, want ? { type: "external", external: { url: want } } : null, photoProps(want)));
   }
 
   const done = io.calls() < CALL_BUDGET;
