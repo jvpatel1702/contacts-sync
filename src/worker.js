@@ -1,0 +1,293 @@
+// Notion -> Google Contacts sync (Cloudflare Worker, runs on a timer)
+//
+// Notion is the main list. Every run:
+//   1. Contacts in Notion with "Sync to phone" ticked (and not Archived) are created/updated in Google.
+//      Unticked or Archived contacts are removed from Google. Edits in Notion win.
+//   2. Contacts deleted from Notion are removed from Google (max 10 per run, as a safety guard).
+//   3. Contacts that exist only in Google (e.g. saved quickly on the phone) are imported into Notion
+//      as Status "To review", Source "Phone".
+//
+// Settings (Worker -> Settings -> Variables and Secrets):
+//   NOTION_TOKEN, NOTION_DATA_SOURCE_ID                       (Secret)
+//   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN (Secret)
+//   APP_PASSCODE    (Secret) protects the manual /run link
+//   DRY_RUN         (Text)   "true" = only report what would happen; set to "false" to sync for real
+
+const NOTION_VERSION = "2025-09-03";
+const PEOPLE = "https://people.googleapis.com/v1/";
+const PERSON_FIELDS = "names,phoneNumbers,emailAddresses,organizations,birthdays,addresses,memberships,clientData,metadata";
+const UPDATE_FIELDS = "names,phoneNumbers,emailAddresses,organizations,birthdays,addresses,memberships,clientData";
+const KEY = "notionPageId";          // marker stored on each Google contact the sync manages
+const CALL_BUDGET = 44;              // Cloudflare free plan allows 50 outbound requests per run
+const MAX_ORPHAN_DELETES = 10;
+
+export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(sync(env).then((r) => console.log(JSON.stringify(r))));
+  },
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname !== "/run") return new Response("Contact sync is running on a schedule.\n");
+    if (!env.APP_PASSCODE || url.searchParams.get("key") !== env.APP_PASSCODE) {
+      return new Response("Wrong passcode\n", { status: 401 });
+    }
+    try {
+      return Response.json(await sync(env), { headers: { "cache-control": "no-store" } });
+    } catch (e) {
+      return Response.json({ error: e.message || String(e) }, { status: 500 });
+    }
+  },
+};
+
+// ---------------------------------------------------------------- sync
+async function sync(env) {
+  const missing = ["NOTION_TOKEN", "NOTION_DATA_SOURCE_ID", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN"]
+    .filter((k) => !env[k]);
+  if (missing.length) throw new Error("Missing setting(s): " + missing.join(", "));
+
+  const dry = env.DRY_RUN !== "false";
+  const io = makeIO(env);
+  const actions = [];
+  const now = new Date().toISOString();
+
+  const pages = await io.notionAll();
+  const addressType = (await io.schema()).properties?.Address?.type || "rich_text";
+  await io.googleLogin();
+  const people = await io.googleAll();
+  const groups = await io.groupMap();
+
+  const byRes = new Map(people.map((p) => [p.resourceName, p]));
+  const pageIds = new Set(pages.map((p) => p.id));
+  const linked = new Set();
+  const room = () => io.calls() < CALL_BUDGET;
+
+  // 1. Notion -> Google
+  for (const page of pages) {
+    const c = readNotion(page);
+    if (c.googleId) linked.add(c.googleId);
+    const want = c.sync && c.status !== "Archived" && !!c.name;
+    const g = c.googleId ? byRes.get(c.googleId) : null;
+    const changed = !c.lastSynced || Date.parse(page.last_edited_time) > Date.parse(c.lastSynced);
+
+    if (want && !g) {
+      if (!room()) break;
+      actions.push({ do: "add to phone", name: c.name });
+      if (dry) continue;
+      const person = await io.createPerson(await toPerson(c, groups, io));
+      await io.updatePage(c.id, {
+        "Google ID": rt(person.resourceName), "Last synced": date(now),
+        ...(c.source ? {} : { Source: { select: { name: "Notion" } } }),
+      });
+    } else if (want && g && changed) {
+      if (!room()) break;
+      actions.push({ do: "update on phone", name: c.name });
+      if (dry) continue;
+      await io.updatePerson(g, await toPerson(c, groups, io), UPDATE_FIELDS);
+      await io.updatePage(c.id, { "Last synced": date(now) });
+    } else if (!want && c.googleId) {
+      if (!room()) break;
+      actions.push({ do: g ? "remove from phone" : "clear stale Google ID", name: c.name });
+      if (dry) continue;
+      if (g) await io.deletePerson(g.resourceName);
+      await io.updatePage(c.id, { "Google ID": rt(""), "Last synced": date(now) });
+    }
+  }
+
+  // 2. Deleted in Notion -> remove from Google
+  const orphans = people.filter((p) => {
+    const id = clientValue(p);
+    return id && !pageIds.has(id) && !linked.has(p.resourceName);
+  });
+  if (orphans.length > MAX_ORPHAN_DELETES) {
+    actions.push({ do: "SKIPPED removals", note: `${orphans.length} phone contacts look deleted in Notion; more than ${MAX_ORPHAN_DELETES}, so nothing was removed. Check before raising the limit.` });
+  } else {
+    for (const p of orphans) {
+      if (!room()) break;
+      actions.push({ do: "remove from phone (deleted in Notion)", name: displayName(p) });
+      if (!dry) await io.deletePerson(p.resourceName);
+    }
+  }
+
+  // 3. Phone-only contacts -> Notion "To review"
+  for (const p of people) {
+    if (clientValue(p) || linked.has(p.resourceName)) continue;
+    const c = fromPerson(p);
+    if (!c.name) continue;
+    if (!room()) break;
+    actions.push({ do: "import to Notion for review", name: c.name });
+    if (dry) continue;
+    const page = await io.createPage({
+      Name: { title: [{ text: { content: c.name } }] },
+      Mobile: { phone_number: c.mobile || null },
+      "Phone 2": { phone_number: c.phone2 || null },
+      Email: { email: c.email || null },
+      Company: rt(c.company), "Job Title": rt(c.jobTitle),
+      // A Place address can only be written with map coordinates, so it's left for you to fill in
+      ...(addressType === "rich_text" ? { Address: rt(c.address) } : {}),
+      Birthday: c.birthday ? date(c.birthday) : { date: null },
+      "Sync to phone": { checkbox: true },
+      Status: { select: { name: "To review" } },
+      Source: { select: { name: "Phone" } },
+      "Google ID": rt(p.resourceName),
+      "Last synced": date(now),
+    });
+    await io.updatePerson(p, { clientData: [{ key: KEY, value: page.id }] }, "clientData");
+  }
+
+  const done = io.calls() < CALL_BUDGET;
+  return {
+    mode: dry ? "DRY RUN (nothing changed; set DRY_RUN to false to sync)" : "synced",
+    finished: done ? true : "partly: more changes remain and will continue on the next run",
+    actions,
+  };
+}
+
+// ---------------------------------------------------------------- mapping
+function readNotion(page) {
+  const p = page.properties || {};
+  const text = (x) => (x?.rich_text || x?.title || []).map((t) => t.plain_text).join("").trim();
+  return {
+    id: page.id,
+    name: text(p.Name),
+    mobile: p.Mobile?.phone_number || "",
+    phone2: p["Phone 2"]?.phone_number || "",
+    email: p.Email?.email || "",
+    company: text(p.Company),
+    jobTitle: text(p["Job Title"]),
+    birthday: p.Birthday?.date?.start || "",
+    address: p.Address?.type === "place"
+      ? (p.Address.place?.address || p.Address.place?.name || "")
+      : text(p.Address),
+    group: p.Group?.select?.name || "",
+    sync: !!p["Sync to phone"]?.checkbox,
+    status: p.Status?.select?.name || p.Status?.status?.name || "",
+    source: p.Source?.select?.name || "",
+    googleId: text(p["Google ID"]),
+    lastSynced: p["Last synced"]?.date?.start || "",
+  };
+}
+
+async function toPerson(c, groups, io) {
+  const parts = c.name.split(/\s+/);
+  const given = parts.length > 1 ? parts.slice(0, -1).join(" ") : parts[0];
+  const family = parts.length > 1 ? parts[parts.length - 1] : "";
+  const memberships = [{ contactGroupMembership: { contactGroupResourceName: "contactGroups/myContacts" } }];
+  if (c.group) {
+    const res = await io.groupFor(groups, c.group);
+    if (res) memberships.push({ contactGroupMembership: { contactGroupResourceName: res } });
+  }
+  const b = c.birthday.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return {
+    names: [{ givenName: given, familyName: family }],
+    phoneNumbers: [c.mobile && { value: c.mobile, type: "mobile" }, c.phone2 && { value: c.phone2, type: "other" }].filter(Boolean),
+    emailAddresses: c.email ? [{ value: c.email }] : [],
+    organizations: c.company || c.jobTitle ? [{ name: c.company, title: c.jobTitle }] : [],
+    birthdays: b ? [{ date: { year: +b[1], month: +b[2], day: +b[3] } }] : [],
+    addresses: c.address ? [{ streetAddress: c.address }] : [],
+    memberships,
+    clientData: [{ key: KEY, value: c.id }],
+  };
+}
+
+function fromPerson(p) {
+  const phones = (p.phoneNumbers || []).map((x) => x.value).filter(Boolean);
+  const org = p.organizations?.[0] || {};
+  const bd = p.birthdays?.find((x) => x.date?.year)?.date;
+  const pad = (n) => String(n).padStart(2, "0");
+  return {
+    name: displayName(p) || phones[0] || p.emailAddresses?.[0]?.value || "",
+    mobile: phones[0] || "", phone2: phones[1] || "",
+    email: p.emailAddresses?.[0]?.value || "",
+    company: org.name || "", jobTitle: org.title || "",
+    birthday: bd ? `${bd.year}-${pad(bd.month)}-${pad(bd.day)}` : "",
+    address: p.addresses?.[0]?.formattedValue || "",
+  };
+}
+
+const displayName = (p) => p.names?.[0]?.displayName || "";
+const clientValue = (p) => (p.clientData || []).find((d) => d.key === KEY)?.value || "";
+const rt = (s) => ({ rich_text: s ? [{ text: { content: String(s).slice(0, 2000) } }] : [] });
+const date = (s) => ({ date: { start: s } });
+
+// ---------------------------------------------------------------- API calls
+function makeIO(env) {
+  let n = 0, token = "";
+
+  async function call(url, opts = {}, label = "") {
+    n++;
+    const r = await fetch(url, opts);
+    const text = await r.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!r.ok) throw new Error(`${label} failed (${r.status}): ${data.message || data.error?.message || data.error || text.slice(0, 200)}`);
+    return data;
+  }
+  const notion = (path, method = "GET", body) => call("https://api.notion.com/v1/" + path, {
+    method,
+    headers: { Authorization: "Bearer " + env.NOTION_TOKEN, "Notion-Version": NOTION_VERSION, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  }, "Notion");
+  const google = (path, method = "GET", body) => call(PEOPLE + path, {
+    method,
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  }, "Google");
+
+  return {
+    calls: () => n,
+
+    async notionAll() {
+      const out = [];
+      let cursor;
+      do {
+        const res = await notion(`data_sources/${env.NOTION_DATA_SOURCE_ID}/query`, "POST",
+          { page_size: 100, ...(cursor ? { start_cursor: cursor } : {}) });
+        out.push(...res.results);
+        cursor = res.has_more ? res.next_cursor : null;
+      } while (cursor);
+      return out;
+    },
+    schema: () => notion("data_sources/" + env.NOTION_DATA_SOURCE_ID),
+    updatePage: (id, properties) => notion("pages/" + id, "PATCH", { properties }),
+    createPage: (properties) => notion("pages", "POST", {
+      parent: { type: "data_source_id", data_source_id: env.NOTION_DATA_SOURCE_ID }, properties,
+    }),
+
+    async googleLogin() {
+      const res = await call("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: env.GOOGLE_CLIENT_ID, client_secret: env.GOOGLE_CLIENT_SECRET,
+          refresh_token: env.GOOGLE_REFRESH_TOKEN, grant_type: "refresh_token",
+        }),
+      }, "Google sign-in");
+      token = res.access_token;
+    },
+    async googleAll() {
+      const out = [];
+      let pageToken;
+      do {
+        const qs = new URLSearchParams({ personFields: PERSON_FIELDS, pageSize: "1000", ...(pageToken ? { pageToken } : {}) });
+        const res = await google("people/me/connections?" + qs);
+        out.push(...(res.connections || []));
+        pageToken = res.nextPageToken;
+      } while (pageToken);
+      return out;
+    },
+    async groupMap() {
+      const res = await google("contactGroups?pageSize=1000");
+      return new Map((res.contactGroups || []).filter((g) => g.groupType === "USER_CONTACT_GROUP").map((g) => [g.name, g.resourceName]));
+    },
+    async groupFor(groups, name) {
+      if (groups.has(name)) return groups.get(name);
+      const g = await google("contactGroups", "POST", { contactGroup: { name } });
+      groups.set(name, g.resourceName);
+      return g.resourceName;
+    },
+    createPerson: (person) => google("people:createContact?personFields=names", "POST", person),
+    updatePerson: (existing, person, fields) =>
+      google(`${existing.resourceName}:updateContact?updatePersonFields=${fields}&personFields=names`, "PATCH",
+        { ...person, etag: existing.etag }),
+    deletePerson: (resourceName) => google(`${resourceName}:deleteContact`, "DELETE"),
+  };
+}

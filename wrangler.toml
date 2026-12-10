@@ -1,0 +1,12 @@
+name = "contacts-sync"   # must match your Worker's name in Cloudflare
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+keep_vars = true        # don't wipe settings added in the dashboard on deploy
+
+[triggers]
+crons = ["*/15 * * * *"]   # every 15 minutes
+
+# Secrets (dashboard or `npx wrangler secret put <NAME>`):
+#   NOTION_TOKEN, NOTION_DATA_SOURCE_ID, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
+#   GOOGLE_REFRESH_TOKEN, APP_PASSCODE
+# Text variable: DRY_RUN = "true" (change to "false" once the dry run looks right)
