@@ -17,8 +17,10 @@
 
 const NOTION_VERSION = "2025-09-03";
 const PEOPLE = "https://people.googleapis.com/v1/";
-const PERSON_FIELDS = "names,phoneNumbers,emailAddresses,organizations,birthdays,addresses,memberships,clientData,metadata,photos";
-const UPDATE_FIELDS = "names,phoneNumbers,emailAddresses,organizations,birthdays,addresses,memberships,clientData";
+const PERSON_FIELDS = "names,phoneNumbers,emailAddresses,organizations,birthdays,addresses,memberships,clientData,metadata,photos,nicknames";
+const UPDATE_FIELDS = "names,nicknames,phoneNumbers,emailAddresses,organizations,birthdays,addresses,memberships,clientData";
+// Optional Notion text properties for the parts of a name, and the Google field each one fills
+const NAME_PARTS = { Prefix: "honorificPrefix", "First Name": "givenName", "Middle Name": "middleName", "Last Name": "familyName", Suffix: "honorificSuffix" };
 const KEY = "notionPageId";          // marker stored on each Google contact the sync manages
 const HASH = "notionHash";           // fingerprint of the Notion fields last copied to the phone
 const CALL_BUDGET = 44;              // Cloudflare free plan allows 50 outbound requests per run
@@ -57,6 +59,10 @@ async function sync(env) {
   const schema = (await io.schema()).properties || {};
   const addressType = schema.Address?.type || "rich_text";
   const hasPhotoProp = schema.Photo?.type === "files";     // optional "Photo" Files property
+  const isText = (k) => schema[k]?.type === "rich_text";    // optional name-part / Nickname properties
+  const nameProps = (c) => Object.fromEntries(
+    [...Object.keys(NAME_PARTS).map((k) => [k, c.parts[k]]), ["Nickname", c.nickname]]
+      .filter(([k]) => isText(k)).map(([k, v]) => [k, rt(v)]));
   const photoProps = (url) => (hasPhotoProp
     ? { Photo: { files: url ? [{ name: "photo.jpg", type: "external", external: { url } }] : [] } } : {});
   await io.googleLogin();
@@ -152,9 +158,14 @@ async function sync(env) {
         "Google ID": rt(p.resourceName),
         "Last synced": date(now),
         ...photoProps(photo),
+        ...nameProps(c),
       });
       // Fingerprint what Notion now holds, so the next run doesn't push it straight back
-      const inNotion = { ...c, address: addressType === "rich_text" ? c.address : "", group: "" };
+      const inNotion = {
+        ...c, address: addressType === "rich_text" ? c.address : "", group: "",
+        parts: Object.fromEntries(Object.keys(NAME_PARTS).map((k) => [k, isText(k) ? c.parts[k] : ""])),
+        nickname: isText("Nickname") ? c.nickname : "",
+      };
       await io.updatePerson(p, { clientData: [{ key: KEY, value: page.id }, { key: HASH, value: fingerprint(inNotion) }] }, "clientData");
     });
   }
@@ -204,14 +215,21 @@ function readNotion(page) {
     status: p.Status?.select?.name || p.Status?.status?.name || "",
     source: p.Source?.select?.name || "",
     googleId: text(p["Google ID"]),
+    parts: Object.fromEntries(Object.keys(NAME_PARTS).map((k) => [k, text(p[k])])),
+    nickname: text(p.Nickname),
     lastSynced: p["Last synced"]?.date?.start || "",
   };
 }
 
+const hasParts = (c) => Object.values(c.parts || {}).some(Boolean);
+
 // Short fingerprint of the fields the sync copies; a change means the contact was edited in Notion
 function fingerprint(c) {
-  const str = JSON.stringify([c.name, c.mobile, c.phone2, c.email, c.company, c.jobTitle, c.birthday, c.address, c.group]
-    .map((v) => String(v || "").trim()));
+  const vals = [c.name, c.mobile, c.phone2, c.email, c.company, c.jobTitle, c.birthday, c.address, c.group];
+  // Name parts and nickname join the fingerprint only when used, so older fingerprints stay valid
+  const extra = [...Object.values(c.parts || {}), c.nickname];
+  if (extra.some((v) => String(v || "").trim())) vals.push(...extra);
+  const str = JSON.stringify(vals.map((v) => String(v || "").trim()));
   let h = 0x811c9dc5;
   for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
   return (h >>> 0).toString(16);
@@ -221,7 +239,8 @@ function fingerprint(c) {
 // labels, 3rd+ phone numbers, extra emails, year-less birthdays, and empty Notion fields.
 function merge(g, person, c) {
   const out = { ...person };
-  if ((g.names?.[0]?.displayName || "") === c.name) out.names = g.names;
+  if (!hasParts(c) && (g.names?.[0]?.displayName || "") === c.name) out.names = g.names;
+  if (!person.nicknames.length) out.nicknames = g.nicknames || [];
   out.phoneNumbers = [...person.phoneNumbers, ...(g.phoneNumbers || []).slice(2)];
   out.emailAddresses = [...person.emailAddresses, ...(g.emailAddresses || []).slice(1)];
   if (!person.organizations.length) out.organizations = g.organizations || [];
@@ -246,7 +265,10 @@ async function toPerson(c, groups, io, hash) {
   }
   const b = c.birthday.match(/^(\d{4})-(\d{2})-(\d{2})/);
   return {
-    names: [{ givenName: given, familyName: family }],
+    names: [hasParts(c)
+      ? Object.fromEntries(Object.entries(NAME_PARTS).map(([k, f]) => [f, c.parts[k] || ""]))
+      : { givenName: given, familyName: family }],
+    nicknames: c.nickname ? [{ value: c.nickname }] : [],
     phoneNumbers: [c.mobile && { value: c.mobile, type: "mobile" }, c.phone2 && { value: c.phone2, type: "other" }].filter(Boolean),
     emailAddresses: c.email ? [{ value: c.email }] : [],
     organizations: c.company || c.jobTitle ? [{ name: c.company, title: c.jobTitle }] : [],
@@ -269,6 +291,8 @@ function fromPerson(p) {
     company: org.name || "", jobTitle: org.title || "",
     birthday: bd ? `${bd.year}-${pad(bd.month)}-${pad(bd.day)}` : "",
     address: p.addresses?.[0]?.formattedValue || "",
+    parts: Object.fromEntries(Object.entries(NAME_PARTS).map(([k, f]) => [k, p.names?.[0]?.[f] || ""])),
+    nickname: p.nicknames?.[0]?.value || "",
   };
 }
 

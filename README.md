@@ -73,7 +73,7 @@ Under the Worker's **Settings → Variables and Secrets**:
 - **Contacts removed from Google** go to Google Contacts' Trash for 30 days, so you can restore them if needed.
 - **Address** can be a Text or a Place property. With Place, addresses go to your phone, but contacts imported from your phone arrive without one, because Notion only accepts a Place with map coordinates.
 - **Updates never remove phone data Notion can't hold:** labels, a 3rd+ phone number, extra emails, birthdays without a year. Clearing a field in Notion also leaves the phone's value in place; delete it on the phone if you want it gone.
-- **Name splitting:** the last word becomes the surname ("Ram Kumar Sharma" → Ram Kumar / Sharma).
+- **Name parts (optional):** add Text properties **Prefix**, **First Name**, **Middle Name**, **Last Name**, **Suffix** and **Nickname**. When any name part is filled, the phone uses the parts instead of **Name**. When they're all empty, **Name** is split automatically (the last word becomes the surname: "Ram Kumar Sharma" → Ram Kumar / Sharma). Contacts imported from the phone get these filled from the phone's own fields.
 
 ## License
 MIT
