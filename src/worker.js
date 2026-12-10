@@ -54,7 +54,11 @@ async function sync(env) {
   const now = new Date().toISOString();
 
   const pages = await io.notionAll();
-  const addressType = (await io.schema()).properties?.Address?.type || "rich_text";
+  const schema = (await io.schema()).properties || {};
+  const addressType = schema.Address?.type || "rich_text";
+  const hasPhotoProp = schema.Photo?.type === "files";     // optional "Photo" Files property
+  const photoProps = (url) => (hasPhotoProp
+    ? { Photo: { files: url ? [{ name: "photo.jpg", type: "external", external: { url } }] : [] } } : {});
   await io.googleLogin();
   const people = await io.googleAll();
   const groups = await io.groupMap();
@@ -135,6 +139,7 @@ async function sync(env) {
       Source: { select: { name: "Phone" } },
       "Google ID": rt(p.resourceName),
       "Last synced": date(now),
+      ...photoProps(photo),
     });
     // Fingerprint what Notion now holds, so the next run doesn't push it straight back
     const inNotion = { ...c, address: addressType === "rich_text" ? c.address : "", group: "" };
@@ -148,10 +153,13 @@ async function sync(env) {
     const want = photoOf(g);
     const have = page.icon?.type === "external" ? page.icon.external.url : "";
     const ours = have.includes("googleusercontent.com");
-    if (want ? photoKey(want) === photoKey(have) : !ours) continue;
+    const file = page.properties?.Photo?.files?.[0]?.external?.url || "";
+    const iconOk = want ? photoKey(want) === photoKey(have) : !ours;
+    const fileOk = !hasPhotoProp || (want ? photoKey(want) === photoKey(file) : !file.includes("googleusercontent.com"));
+    if (iconOk && fileOk) continue;
     if (!room()) break;
     actions.push({ do: want ? "photo to Notion" : "remove photo in Notion", name: readNotion(page).name });
-    if (!dry) await io.setIcon(page.id, want ? { type: "external", external: { url: want } } : null);
+    if (!dry) await io.setIcon(page.id, want ? { type: "external", external: { url: want } } : null, photoProps(want));
   }
 
   const done = io.calls() < CALL_BUDGET;
@@ -305,7 +313,7 @@ function makeIO(env) {
       parent: { type: "data_source_id", data_source_id: env.NOTION_DATA_SOURCE_ID }, properties,
       ...(icon ? { icon } : {}),
     }),
-    setIcon: (id, icon) => notion("pages/" + id, "PATCH", { icon }),
+    setIcon: (id, icon, properties) => notion("pages/" + id, "PATCH", { icon, properties }),
 
     async googleLogin() {
       const res = await call("https://oauth2.googleapis.com/token", {
