@@ -143,7 +143,7 @@ async function sync(env) {
     if (!room()) break;
     await attempt({ do: "import to Notion for review", name: c.name }, async () => {
       const photo = photoOf(p);
-      const page = await io.createPage(photo ? { type: "external", external: { url: photo } } : null, {
+      const page = await io.createPage(photo, {
         Name: { title: [{ text: { content: c.name } }] },
         Mobile: { phone_number: c.mobile || null },
         "Phone 2": { phone_number: c.phone2 || null },
@@ -178,12 +178,14 @@ async function sync(env) {
     const have = page.icon?.type === "external" ? page.icon.external.url : "";
     const ours = have.includes("googleusercontent.com");
     const file = page.properties?.Photo?.files?.[0]?.external?.url || "";
-    const iconOk = want ? photoKey(want) === photoKey(have) : !ours;
+    const cover = page.cover?.type === "external" ? page.cover.external.url : "";
+    const iconOk = (want ? photoKey(want) === photoKey(have) : !ours)
+      && (want ? photoKey(want) === photoKey(cover) : !cover.includes("googleusercontent.com"));
     const fileOk = !hasPhotoProp || (want ? photoKey(want) === photoKey(file) : !file.includes("googleusercontent.com"));
     if (iconOk && fileOk) continue;
     if (!room()) break;
     await attempt({ do: want ? "photo to Notion" : "remove photo in Notion", name: readNotion(page).name },
-      () => io.setIcon(page.id, want ? { type: "external", external: { url: want } } : null, photoProps(want)));
+      () => io.setPhoto(page.id, want, photoProps(want)));
   }
 
   const done = io.calls() < CALL_BUDGET;
@@ -302,6 +304,10 @@ function photoOf(p) {
   return ph ? ph.url.replace(/=s\d+(-[a-z]+)?$/, "") + "=s200" : "";
 }
 const photoKey = (url) => (url || "").split("=")[0];
+const photoLooks = (url) => ({
+  icon: { type: "external", external: { url } },
+  cover: { type: "external", external: { url: photoKey(url) + "=s1000" } },  // sharper for the wide cover
+});
 const displayName = (p) => p.names?.[0]?.displayName || "";
 const clientValue = (p, key = KEY) => (p.clientData || []).find((d) => d.key === key)?.value || "";
 const rt = (s) => ({ rich_text: s ? [{ text: { content: String(s).slice(0, 2000) } }] : [] });
@@ -346,11 +352,13 @@ function makeIO(env) {
     },
     schema: () => notion("data_sources/" + env.NOTION_DATA_SOURCE_ID),
     updatePage: (id, properties) => notion("pages/" + id, "PATCH", { properties }),
-    createPage: (icon, properties) => notion("pages", "POST", {
+    createPage: (photo, properties) => notion("pages", "POST", {
       parent: { type: "data_source_id", data_source_id: env.NOTION_DATA_SOURCE_ID }, properties,
-      ...(icon ? { icon } : {}),
+      ...(photo ? photoLooks(photo) : {}),
     }),
-    setIcon: (id, icon, properties) => notion("pages/" + id, "PATCH", { icon, properties }),
+    // Photo as page icon (lists, mentions) and cover (Gallery "Page cover" preview), plus the Photo field
+    setPhoto: (id, photo, properties) => notion("pages/" + id, "PATCH",
+      { ...(photo ? photoLooks(photo) : { icon: null, cover: null }), properties }),
 
     async googleLogin() {
       const res = await call("https://oauth2.googleapis.com/token", {

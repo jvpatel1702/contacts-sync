@@ -5,7 +5,7 @@ Keep your contacts in Notion, with as much detail as you like, and get a clean c
 - **Notion is the main list.** Contacts with **Sync to phone** ticked are copied to Google Contacts every 5 minutes, and from there to your phone.
 - **Unticked, Archived or deleted contacts are removed from your phone.** Edits made in Notion always win.
 - **Contacts saved quickly on your phone** come into Notion as **Status: To review**, **Source: Phone**, so nothing gets lost.
-- **Photos come from your phone.** A contact's phone photo becomes its Notion page icon (and fills an optional **Photo** Files property, for Gallery views), and stays updated when you add or change it on the phone.
+- **Photos come from your phone.** A contact's phone photo becomes its Notion page icon and cover (set a Gallery view's card preview to **Page cover** to see faces), and fills an optional **Photo** Files property, and stays updated when you add or change it on the phone.
 - **Groups become Google labels.** Only phone-relevant fields are copied: name, phones, email, company, job title, birthday and address. Everything else stays in Notion.
 
 ## Setup
