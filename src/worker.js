@@ -91,8 +91,8 @@ async function sync(env) {
     const want = c.sync && c.status !== "Archived" && !!c.name;
     // Name wins: if Name was edited and the name parts no longer spell it, rebuild the parts
     // from Name, so editing one field is enough. The new parts are written back to Notion below.
-    const rebuildParts = want && hasParts(c) && partsName(c.parts) !== c.name.replace(/\s+/g, " ").trim();
-    if (rebuildParts) c.parts = splitName(c.name);
+    const rebuildParts = want && hasParts(c) && partsCore(c.parts) !== coreName(c.name, c.parts);
+    if (rebuildParts) c.parts = splitName(c.name, c.parts);
     const g = c.googleId ? byRes.get(c.googleId) : null;
     const owner = g ? clientValue(g) : "";
     if (owner && owner !== c.id && pageIds.has(owner)) {
@@ -232,13 +232,26 @@ function readNotion(page) {
 }
 
 const hasParts = (c) => Object.values(c.parts || {}).some(Boolean);
-// The full name the parts spell out, e.g. "Dr. Ram Kumar Sharma"
-const partsName = (parts) => Object.keys(NAME_PARTS).map((k) => parts[k] || "").filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
-// Name -> parts: the last word is the surname ("Ram Kumar Sharma" -> Ram Kumar / Sharma)
-function splitName(name) {
-  const words = name.trim().split(/\s+/);
+const squash = (t) => String(t || "").replace(/\s+/g, " ").trim();
+// The name the parts spell out, without Prefix and Suffix (those live in their own properties)
+const partsCore = (parts) => squash(["First Name", "Middle Name", "Last Name"].map((k) => parts[k] || "").join(" "));
+// Name without a Prefix at the start or Suffix at the end, if one was typed into Name too
+function coreName(name, parts = {}) {
+  let n = squash(name);
+  const pre = squash(parts.Prefix), suf = squash(parts.Suffix);
+  if (pre && n.toLowerCase().startsWith(pre.toLowerCase() + " ")) n = n.slice(pre.length + 1);
+  if (suf && n.toLowerCase().endsWith(" " + suf.toLowerCase())) n = n.slice(0, -suf.length - 1);
+  return squash(n.replace(/,$/, ""));
+}
+// Name -> parts: first word = First Name, last word = Last Name, everything between = Middle Name.
+// Prefix and Suffix are kept from their own properties, never taken from Name.
+function splitName(name, keep = {}) {
+  const words = coreName(name, keep).split(" ").filter(Boolean);
   const parts = Object.fromEntries(Object.keys(NAME_PARTS).map((k) => [k, ""]));
-  parts["First Name"] = words.length > 1 ? words.slice(0, -1).join(" ") : words[0] || "";
+  parts.Prefix = squash(keep.Prefix);
+  parts.Suffix = squash(keep.Suffix);
+  parts["First Name"] = words[0] || "";
+  parts["Middle Name"] = words.length > 2 ? words.slice(1, -1).join(" ") : "";
   parts["Last Name"] = words.length > 1 ? words[words.length - 1] : "";
   return parts;
 }
@@ -275,9 +288,7 @@ function merge(g, person, c) {
 }
 
 async function toPerson(c, groups, io, hash) {
-  const parts = c.name.split(/\s+/);
-  const given = parts.length > 1 ? parts.slice(0, -1).join(" ") : parts[0];
-  const family = parts.length > 1 ? parts[parts.length - 1] : "";
+  const split = splitName(c.name);
   const memberships = [{ contactGroupMembership: { contactGroupResourceName: "contactGroups/myContacts" } }];
   if (c.group) {
     const res = await io.groupFor(groups, c.group);
@@ -287,7 +298,7 @@ async function toPerson(c, groups, io, hash) {
   return {
     names: [hasParts(c)
       ? Object.fromEntries(Object.entries(NAME_PARTS).map(([k, f]) => [f, c.parts[k] || ""]))
-      : { givenName: given, familyName: family }],
+      : { givenName: split["First Name"], middleName: split["Middle Name"], familyName: split["Last Name"] }],
     nicknames: c.nickname ? [{ value: c.nickname }] : [],
     phoneNumbers: [c.mobile && { value: c.mobile, type: "mobile" }, c.phone2 && { value: c.phone2, type: "other" }].filter(Boolean),
     emailAddresses: c.email ? [{ value: c.email }] : [],
@@ -304,7 +315,7 @@ function fromPerson(p) {
   const org = p.organizations?.[0] || {};
   const bd = p.birthdays?.find((x) => x.date?.year)?.date;
   const pad = (n) => String(n).padStart(2, "0");
-  return {
+  const c = {
     name: displayName(p) || phones[0] || p.emailAddresses?.[0]?.value || "",
     mobile: phones[0] || "", phone2: phones[1] || "",
     email: p.emailAddresses?.[0]?.value || "",
@@ -314,6 +325,9 @@ function fromPerson(p) {
     parts: Object.fromEntries(Object.entries(NAME_PARTS).map(([k, f]) => [k, p.names?.[0]?.[f] || ""])),
     nickname: p.nicknames?.[0]?.value || "",
   };
+  // Prefix and Suffix go in their own properties, not in Name
+  if ((c.parts.Prefix || c.parts.Suffix) && partsCore(c.parts)) c.name = partsCore(c.parts);
+  return c;
 }
 
 // A real photo set on the phone (not Google's generated letter avatar), at a size good for an icon
