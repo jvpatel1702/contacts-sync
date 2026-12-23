@@ -63,6 +63,9 @@ async function sync(env) {
   const nameProps = (c) => Object.fromEntries(
     [...Object.keys(NAME_PARTS).map((k) => [k, c.parts[k]]), ["Nickname", c.nickname]]
       .filter(([k]) => isText(k)).map(([k, v]) => [k, rt(v)]));
+  // Name parts only (not Nickname), for writing rebuilt parts back to Notion
+  const namePartProps = (c) => Object.fromEntries(
+    Object.keys(NAME_PARTS).filter((k) => isText(k)).map((k) => [k, rt(c.parts[k])]));
   const photoProps = (url) => (hasPhotoProp
     ? { Photo: { files: url ? [{ name: "photo.jpg", type: "external", external: { url } }] : [] } } : {});
   await io.googleLogin();
@@ -86,6 +89,10 @@ async function sync(env) {
     const c = readNotion(page);
     if (c.googleId) linked.add(c.googleId);
     const want = c.sync && c.status !== "Archived" && !!c.name;
+    // Name wins: if Name was edited and the name parts no longer spell it, rebuild the parts
+    // from Name, so editing one field is enough. The new parts are written back to Notion below.
+    const rebuildParts = want && hasParts(c) && partsName(c.parts) !== c.name.replace(/\s+/g, " ").trim();
+    if (rebuildParts) c.parts = splitName(c.name);
     const g = c.googleId ? byRes.get(c.googleId) : null;
     const owner = g ? clientValue(g) : "";
     if (owner && owner !== c.id && pageIds.has(owner)) {
@@ -103,13 +110,14 @@ async function sync(env) {
         await io.updatePage(c.id, {
           "Google ID": rt(person.resourceName), "Last synced": date(now),
           ...(c.source ? {} : { Source: { select: { name: "Notion" } } }),
+          ...(rebuildParts ? namePartProps(c) : {}),
         });
       });
     } else if (want && g && changed) {
       if (!room()) break;
-      await attempt({ do: "update on phone", name: c.name }, async () => {
+      await attempt({ do: rebuildParts ? "update on phone (name parts rebuilt from Name)" : "update on phone", name: c.name }, async () => {
         await io.updatePerson(g, merge(g, await toPerson(c, groups, io, h), c), UPDATE_FIELDS);
-        await io.updatePage(c.id, { "Last synced": date(now) });
+        await io.updatePage(c.id, { "Last synced": date(now), ...(rebuildParts ? namePartProps(c) : {}) });
       });
     } else if (!want && c.googleId) {
       if (!room()) break;
@@ -224,6 +232,16 @@ function readNotion(page) {
 }
 
 const hasParts = (c) => Object.values(c.parts || {}).some(Boolean);
+// The full name the parts spell out, e.g. "Dr. Ram Kumar Sharma"
+const partsName = (parts) => Object.keys(NAME_PARTS).map((k) => parts[k] || "").filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+// Name -> parts: the last word is the surname ("Ram Kumar Sharma" -> Ram Kumar / Sharma)
+function splitName(name) {
+  const words = name.trim().split(/\s+/);
+  const parts = Object.fromEntries(Object.keys(NAME_PARTS).map((k) => [k, ""]));
+  parts["First Name"] = words.length > 1 ? words.slice(0, -1).join(" ") : words[0] || "";
+  parts["Last Name"] = words.length > 1 ? words[words.length - 1] : "";
+  return parts;
+}
 
 // Short fingerprint of the fields the sync copies; a change means the contact was edited in Notion
 function fingerprint(c) {
